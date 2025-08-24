@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hacking Terminal (Simulated)</title>
+<style>
+  :root{
+    --bg:#000;
+    --fg:#00e676; /* neon-ish green */
+    --fg-dim:#1bb954;
+    --accent:#10b981;
+  }
+  html,body{height:100%}
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--fg);
+    font:16px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    overflow:hidden;
+  }
+  .wrap{position:relative;height:100%;padding:18px 16px 32px;box-sizing:border-box}
+  .screen{
+    height:100%;
+    border-radius:14px;
+    padding:18px 16px;
+    box-sizing:border-box;
+    background:radial-gradient(1200px 400px at 50% -20%, rgba(16,185,129,.08), transparent 60%), #000;
+    box-shadow: 0 0 0 1px rgba(16,185,129,.15), inset 0 0 32px rgba(16,185,129,.08), 0 30px 80px rgba(0,0,0,.8);
+    position:relative;
+    overflow:auto;
+  }
+  /* subtle scanlines */
+  .screen::after{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px);background-size:100% 3px;pointer-events:none;mix-blend-mode:overlay}
+
+  .toolbar{position:absolute;top:8px;right:12px;font-size:12px;color:var(--fg-dim);opacity:.9}
+  .toolbar button{background:transparent;border:1px solid var(--fg-dim);color:var(--fg);padding:4px 8px;margin-left:6px;border-radius:8px;cursor:pointer}
+  .toolbar button:active{transform:translateY(1px)}
+
+  .out{white-space:pre-wrap}
+  .line{display:block}
+  .prompt{color:var(--accent)}
+  .dim{color:var(--fg-dim)}
+  .cursor{display:inline-block;width:9px;height:1.2em;vertical-align:-0.2em;background:var(--fg);animation:blink 1s step-end infinite}
+  @keyframes blink{50%{opacity:0}}
+
+  .status{position:absolute;bottom:8px;left:16px;font-size:12px;color:var(--fg-dim);opacity:.9}
+
+  /* progress bar */
+  .bar{display:inline-block;width:22ch;border:1px solid var(--fg-dim);padding:1px;margin:2px 0}
+  .fill{display:block;height:10px;background:var(--fg)}
+
+  a{color:var(--fg)}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="screen" id="screen" tabindex="0" aria-label="terminal window">
+      <div class="toolbar">
+        <span id="mode" class="dim">speed 1×</span>
+        <button id="toggleSound" title="S">🔊 sound</button>
+        <button id="speedBtn" title="F">⏩ faster</button>
+        <button id="pauseBtn" title="Space">⏯︎ pause</button>
+      </div>
+      <div id="out" class="out" role="log" aria-live="polite"></div>
+      <div class="status dim">click or press Enter to start • S: sound • F: faster • Space: pause • R: restart</div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const out = document.getElementById('out');
+  const screen = document.getElementById('screen');
+  const mode = document.getElementById('mode');
+  const speedBtn = document.getElementById('speedBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const toggleSoundBtn = document.getElementById('toggleSound');
+
+  // --- Audio: tiny click using Web Audio API (no external files)
+  let audioEnabled = false;
+  let ctx;
+  function clickSound() {
+    if (!audioEnabled) return;
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'square';
+    o.frequency.value = 420 + Math.random()*40;
+    g.gain.value = 0.03; // quiet
+    o.connect(g); g.connect(ctx.destination);
+    o.start();
+    o.stop(ctx.currentTime + 0.02);
+  }
+
+  // --- Utilities
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const now = () => new Date().toISOString().replace('T',' ').split('.')[0];
+
+  let speed = 1; // 1x, 2x, 4x
+  let paused = false;
+  function setSpeed(next) {
+    speed = next; mode.textContent = `speed ${speed}×`;
+  }
+
+  function scrollToBottom(){ screen.scrollTop = screen.scrollHeight; }
+
+  function makeLine(html) {
+    const div = document.createElement('div');
+    div.className = 'line';
+    if (html != null) div.innerHTML = html; // controlled content below only
+    out.appendChild(div);
+    scrollToBottom();
+    return div;
+  }
+
+  function makePrompt() {
+    const host = 'alpha';
+    const user = 'root';
+    const path = '/ops';
+    const line = makeLine(`<span class="prompt">${user}@${host}</span>:<span class="dim">${path}</span>$ `);
+    const cursor = document.createElement('span');
+    cursor.className = 'cursor';
+    line.appendChild(cursor);
+    return { line, cursor };
+  }
+
+  async function typeInto(line, text) {
+    // insert before cursor if present
+    const cursor = line.querySelector('.cursor');
+    for (const ch of text) {
+      while (paused) { await sleep(50); }
+      clickSound();
+      if (cursor) cursor.before(ch);
+      else line.textContent += ch;
+      await sleep((12 + Math.random()*28) / speed); // char pace
+    }
+  }
+
+  async function printOutput(lines, opts={}){
+    const { typed=false, delay=60 } = opts;
+    for (const l of lines) {
+      while (paused) { await sleep(50); }
+      const line = makeLine('');
+      if (typed) await typeInto(line, l);
+      else { line.textContent = l; }
+      await sleep(delay / speed);
+    }
+  }
+
+  function progress(label){
+    const wrap = makeLine('');
+    const text = document.createElement('span');
+    text.textContent = label + ' ';
+    const bar = document.createElement('span');
+    bar.className = 'bar';
+    const fill = document.createElement('span');
+    fill.className = 'fill';
+    bar.appendChild(fill);
+    wrap.append(text, bar);
+
+    return async (duration=1200) => {
+      const start = performance.now();
+      while (true){
+        while (paused) { await sleep(50); }
+        const t = performance.now() - start;
+        const p = Math.min(1, t / (duration/ speed));
+        fill.style.width = Math.round(p*100)+'%';
+        if (p >= 1) break;
+        await sleep(16);
+      }
+    }
+  }
+
+  // --- Scenario script: mix of believable security ops-ish commands
+  const script = [
+    async () => { const {line} = makePrompt(); await typeInto(line, 'whoami'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([ 'root' ], { delay: 250 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'date'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([ now() + ' UTC' ], { delay: 250 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'ip a | grep inet'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      'inet 10.0.3.42/24 brd 10.0.3.255 scope global eth0',
+      'inet 172.17.0.1/16 scope global docker0',
+    ]); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'nmap -p- 10.0.3.1'); line.querySelector('.cursor')?.remove(); },
+    async () => {
+      const run = progress('scanning');
+      await run(1500);
+      await printOutput([
+        'Discovered open port 22/tcp   ssh',
+        'Discovered open port 80/tcp   http',
+        'Discovered open port 5432/tcp postgresql',
+      ], { delay: 200 });
+    },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'ssh root@10.0.3.1'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      'root@10.0.3.1\'s password: ********',
+      'Permission denied, please try again.',
+      'root@10.0.3.1\'s password: ********',
+      'Access granted. Last login: ' + now(),
+    ], { delay: 250 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'tail -f /var/log/auth.log | head -n 4'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      now()+' sshd[2142]: Accepted password for root from 10.0.3.42',
+      now()+' sudo:   root : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/vim /etc/hosts',
+      now()+' systemd[1]: Started postgresql.service',
+      now()+' kernel: audit: type=1105 msg=audit('+Date.now()+'): pid=2142 uid=0 exe="/usr/sbin/sshd"'
+    ]); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'hexdump -C /dev/urandom | head -n 3'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      '00000000  6f a4 2b 1f 9c 88 73 d4  3a 56 01 99 7e 42 10 0a  |o.+...s.:V..~B..|',
+      '00000010  4f 1b 6a 90 28 9f 2e 33  c0 10 ff 00 73 00 1a 2b  |O.j.(..3....s..+|',
+      '00000020  87 61 00 3d 9a 2b 41 00  00 00 00 00 00 00 00 00  |.a.=.+A.........|',
+    ], { delay: 120 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'ps aux | grep -v grep | head -n 5'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      'root         1  0.0  0.1   1692   928 ?        Ss   00:00   0:01 /sbin/init',
+      'root       423  0.1  1.2  76240 12088 ?        Ssl  00:01   0:03 /usr/bin/containerd',
+      'postgres   888  2.3  2.6 256432 26744 ?        Ssl  00:02   0:12 /usr/lib/postgresql',
+      'root       942  0.0  0.3  11800  3320 pts/0    Ss+  00:03   0:00 /bin/bash',
+      'root      1021  0.0  0.2  10120  2400 pts/0    R+   00:04   0:00 top'
+    ], { delay: 140 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'tcpdump -n -c 3 port 80'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      'listening on eth0, link-type EN10MB (Ethernet), capture size 262144 bytes',
+      'IP 10.0.3.42.51532 > 10.0.3.1.80: Flags [S], seq 1782934, win 64240, length 0',
+      'IP 10.0.3.1.80 > 10.0.3.42.51532: Flags [S.], seq 881122, ack 1782935, win 65160, length 0',
+      'IP 10.0.3.42.51532 > 10.0.3.1.80: Flags [.], ack 1, win 64240, length 0',
+    ], { delay: 130 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'openssl rand -base64 24'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      'qj1qkW8m0YxH9W6kKzJm2b3t8rV6xqzX=='
+    ], { delay: 250 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'curl -s http://10.0.3.1/metrics | head -n 3'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput([
+      '# HELP app_requests_total Total HTTP requests',
+      '# TYPE app_requests_total counter',
+      'app_requests_total{status="200",method="GET"} 4217'
+    ], { delay: 200 }); },
+
+    async () => { const {line} = makePrompt(); await typeInto(line, 'echo DONE && logout'); line.querySelector('.cursor')?.remove(); },
+    async () => { await printOutput(['DONE']); },
+    async () => { await printOutput(['Connection to 10.0.3.1 closed.'], { delay: 400 }); },
+    async () => { const p = progress('closing'); await p(900); },
+    async () => { makeLine('\n<span class="dim">Session terminated.</span>'); }
+  ];
+
+  let running = false;
+  async function run(){
+    if (running) return; running = true;
+    out.innerHTML = '';
+    makeLine('<span class="dim">[SIM]</span> initializing display driver...');
+    await sleep(400/ speed);
+    for (const step of script){
+      await step();
+    }
+    running = false;
+  }
+
+  // controls
+  speedBtn.addEventListener('click', () => setSpeed(speed === 1 ? 2 : speed === 2 ? 4 : 1));
+  toggleSoundBtn.addEventListener('click', () => { audioEnabled = !audioEnabled; toggleSoundBtn.textContent = audioEnabled ? '🔈 sound on' : '🔊 sound'; });
+  pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? '▶︎ resume' : '⏯︎ pause'; });
+
+  screen.addEventListener('click', () => { if (!running) run(); });
+  screen.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !running) run();
+    if (e.key.toLowerCase() === 'f') setSpeed(speed === 1 ? 2 : speed === 2 ? 4 : 1);
+    if (e.key.toLowerCase() === 's') { audioEnabled = !audioEnabled; toggleSoundBtn.textContent = audioEnabled ? '🔈 sound on' : '🔊 sound'; }
+    if (e.key === ' ') { e.preventDefault(); paused = !paused; pauseBtn.textContent = paused ? '▶︎ resume' : '⏯︎ pause'; }
+    if (e.key.toLowerCase() === 'r' && !running) run();
+  });
+
+  // focus for key controls
+  screen.focus();
+})();
+</script>
+</body>
+</html>
